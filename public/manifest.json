@@ -1,0 +1,15 @@
+{
+  "name": "Welington IPTV Web",
+  "short_name": "Welington IPTV",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#060b16",
+  "theme_color": "#0ea5e9",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

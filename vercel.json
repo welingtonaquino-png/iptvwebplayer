@@ -1,0 +1,17 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/(.*)",
+      "destination": "/api/$1"
+    },
+    {
+      "source": "/((?!api/|assets/|manifest\\.json|favicon\\.svg).*)",
+      "destination": "/index.html"
+    }
+  ],
+  "functions": {
+    "api/proxy.ts": {
+      "maxDuration": 60
+    }
+  }
+}
