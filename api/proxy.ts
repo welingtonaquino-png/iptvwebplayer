@@ -1,4 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
+import http from 'node:http';
+import https from 'node:https';
+import { URL } from 'node:url';
 
 function setCors(res: VercelResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -7,35 +10,123 @@ function setCors(res: VercelResponse) {
   res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Content-Type');
 }
 
-async function fetchWithFallback(targetUrl: string, rangeHeader?: string): Promise<{ response: Response; finalUrl: string }> {
-  const headers: Record<string, string> = {
-    'User-Agent': 'VLC/3.0.18 LibVLC/3.0.18',
-    'Accept': '*/*'
-  };
-  if (rangeHeader) {
-    headers['Range'] = rangeHeader;
+interface RawUpstream {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  stream: http.IncomingMessage;
+  finalUrl: string;
+}
+
+const insecureHttpsAgent = new https.Agent({
+  rejectUnauthorized: false,
+  keepAlive: false
+});
+
+function requestOnce(
+  targetUrl: string,
+  userAgent: string,
+  rangeHeader?: string,
+  redirectsLeft = 5,
+  timeoutMs = 15000
+): Promise<RawUpstream> {
+  return new Promise((resolve, reject) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(targetUrl);
+    } catch {
+      reject(new Error(`URL inválida: ${targetUrl}`));
+      return;
+    }
+
+    const isHttps = parsed.protocol === 'https:';
+    const mod = isHttps ? https : http;
+
+    const reqHeaders: Record<string, string> = {
+      'User-Agent': userAgent,
+      'Accept': '*/*',
+      'Connection': 'close'
+    };
+    if (rangeHeader) reqHeaders['Range'] = rangeHeader;
+
+    const req = mod.request(
+      parsed,
+      {
+        method: 'GET',
+        headers: reqHeaders,
+        timeout: timeoutMs,
+        ...(isHttps ? { agent: insecureHttpsAgent } : {})
+      },
+      (resp) => {
+        const status = resp.statusCode || 500;
+        const loc = resp.headers.location;
+        if (status >= 300 && status < 400 && loc && redirectsLeft > 0) {
+          resp.resume();
+          try {
+            const nextUrl = new URL(loc, parsed).toString();
+            requestOnce(nextUrl, userAgent, rangeHeader, redirectsLeft - 1, timeoutMs)
+              .then(resolve)
+              .catch(reject);
+          } catch (e) {
+            reject(e);
+          }
+          return;
+        }
+        resolve({ status, headers: resp.headers, stream: resp, finalUrl: targetUrl });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`Timeout após ${Math.round(timeoutMs / 1000)}s conectando a ${parsed.host}`));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function fetchWithSmartFallback(targetUrl: string, rangeHeader?: string): Promise<RawUpstream> {
+  const userAgents = [
+    'IPTVSmartersPro',
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    'VLC/3.0.18 LibVLC/3.0.18'
+  ];
+
+  const candidates = [targetUrl];
+  if (targetUrl.toLowerCase().startsWith('http://')) {
+    candidates.push('https://' + targetUrl.slice(7));
+  } else if (targetUrl.toLowerCase().startsWith('https://')) {
+    candidates.push('http://' + targetUrl.slice(8));
   }
 
-  try {
-    const response = await fetch(targetUrl, {
-      method: 'GET',
-      headers,
-      redirect: 'follow'
-    });
-    return { response, finalUrl: response.url || targetUrl };
-  } catch (err) {
-    // Fallback automatic https:// -> http:// when IPTV server does not speak TLS on that port
-    if (targetUrl.toLowerCase().startsWith('https://')) {
-      const httpUrl = 'http://' + targetUrl.slice(8);
-      const response = await fetch(httpUrl, {
-        method: 'GET',
-        headers,
-        redirect: 'follow'
-      });
-      return { response, finalUrl: response.url || httpUrl };
+  let lastErr: unknown = null;
+
+  for (const url of candidates) {
+    for (const ua of userAgents) {
+      try {
+        const result = await requestOnce(url, ua, rangeHeader, 5, 12000);
+        // If blocked by 403/406/429 with this UA, try next UA
+        if ((result.status === 403 || result.status === 406) && ua !== userAgents[userAgents.length - 1]) {
+          result.stream.resume();
+          continue;
+        }
+        return result;
+      } catch (err) {
+        lastErr = err;
+        // Network/timeout error usually won't change by swapping UA, move to next protocol candidate
+        break;
+      }
     }
-    throw err;
   }
+
+  throw lastErr instanceof Error ? lastErr : new Error('Não foi possível conectar ao servidor IPTV');
+}
+
+function readStreamText(stream: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    stream.on('data', (c: Buffer) => chunks.push(c));
+    stream.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
+    stream.on('error', reject);
+  });
 }
 
 function rewriteM3u8(body: string, baseUrl: string): string {
@@ -46,7 +137,6 @@ function rewriteM3u8(body: string, baseUrl: string): string {
       const trimmed = line.trim();
       if (!trimmed) return line;
       if (trimmed.startsWith('#')) {
-        // Rewrite URI="..." inside EXT-X-KEY or EXT-X-MAP
         return line.replace(/URI="([^"]+)"/g, (_m, uri) => {
           try {
             const abs = new URL(uri, base).toString();
@@ -85,18 +175,22 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
   try {
     const range = typeof req.headers.range === 'string' ? req.headers.range : undefined;
-    const { response, finalUrl } = await fetchWithFallback(rawUrl, range);
+    const { status, headers, stream, finalUrl } = await fetchWithSmartFallback(rawUrl, range);
 
-    const contentType = response.headers.get('content-type') || 'application/octet-stream';
+    const contentTypeHeader = headers['content-type'];
+    const contentType = Array.isArray(contentTypeHeader)
+      ? contentTypeHeader[0]
+      : contentTypeHeader || 'application/octet-stream';
+
     const isHlsPlaylist =
       shouldRewrite &&
       (contentType.toLowerCase().includes('mpegurl') || finalUrl.toLowerCase().includes('.m3u8'));
 
-    res.status(response.status);
+    res.status(status);
     res.setHeader('Cache-Control', 'no-store');
 
     if (isHlsPlaylist) {
-      const text = await response.text();
+      const text = await readStreamText(stream);
       const rewritten = rewriteM3u8(text, finalUrl);
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
       res.send(rewritten);
@@ -104,27 +198,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     res.setHeader('Content-Type', contentType);
-    const contentLength = response.headers.get('content-length');
-    const contentRange = response.headers.get('content-range');
-    if (contentLength) res.setHeader('Content-Length', contentLength);
-    if (contentRange) res.setHeader('Content-Range', contentRange);
+    const contentLength = headers['content-length'];
+    const contentRange = headers['content-range'];
+    if (contentLength) res.setHeader('Content-Length', String(contentLength));
+    if (contentRange) res.setHeader('Content-Range', String(contentRange));
 
-    if (!response.body) {
-      res.end();
-      return;
-    }
-
-    const reader = response.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        res.write(Buffer.from(value));
-      }
-    }
-    res.end();
+    stream.on('error', () => {
+      if (!res.writableEnded) res.end();
+    });
+    stream.pipe(res);
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : 'Falha ao conectar ao servidor IPTV';
-    res.status(502).json({ error: message });
+    const msg = err instanceof Error ? err.message : 'Falha ao conectar ao servidor IPTV';
+    const causeCode =
+      err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+    const detail = causeCode ? `${msg} (${causeCode})` : msg;
+    res.status(502).json({
+      error: detail,
+      hint: 'Se o provedor IPTV bloquear IPs de nuvem/datacenter (Vercel), a requisição via proxy pode dar timeout ou erro 502.'
+    });
   }
 }

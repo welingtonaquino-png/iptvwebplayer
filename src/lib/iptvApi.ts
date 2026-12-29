@@ -17,10 +17,28 @@ export function proxiedUrl(url: string, rewriteHls = false): string {
   return `/api/proxy?${rewriteHls ? 'rewrite=1&' : ''}url=${encodeURIComponent(url)}`;
 }
 
+async function readErrorDetail(resp: Response): Promise<string> {
+  try {
+    const data = (await resp.json()) as { error?: string; hint?: string };
+    if (data?.error) return data.error;
+  } catch {
+    // ignore non-json error body
+  }
+  return `Erro HTTP ${resp.status} ao consultar servidor`;
+}
+
 async function fetchJson<T>(url: string): Promise<T> {
   const resp = await fetch(proxiedUrl(url));
   if (!resp.ok) {
-    throw new Error(`Erro HTTP ${resp.status} ao consultar servidor`);
+    const detail = await readErrorDetail(resp);
+    // Fallback: try direct browser fetch if server allows CORS
+    try {
+      const direct = await fetch(url);
+      if (direct.ok) return (await direct.json()) as T;
+    } catch {
+      // ignore CORS/mixed-content direct error and throw proxy detail
+    }
+    throw new Error(detail);
   }
   return (await resp.json()) as T;
 }
@@ -28,7 +46,7 @@ async function fetchJson<T>(url: string): Promise<T> {
 export async function authenticate(creds: Credentials): Promise<string> {
   if (creds.mode === 'm3u') {
     const resp = await fetch(proxiedUrl(cleanServer(creds)));
-    if (!resp.ok) throw new Error(`Erro HTTP ${resp.status} ao baixar lista M3U`);
+    if (!resp.ok) throw new Error(await readErrorDetail(resp));
     const text = await resp.text();
     if (!text.includes('#EXTM3U') && !text.includes('#EXTINF')) {
       throw new Error('A URL informada não parece ser uma lista M3U válida.');
