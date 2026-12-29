@@ -12,7 +12,7 @@ import {
   Volume2,
   VolumeX
 } from 'lucide-react';
-import { proxiedUrl } from '../lib/iptvApi';
+import { edgeStreamUrl } from '../lib/iptvApi';
 
 interface VideoPlayerProps {
   title: string;
@@ -46,7 +46,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [reloadNonce, setReloadNonce] = useState(0);
 
   const effectiveUrl = useProxy
-    ? proxiedUrl(sourceUrl, sourceUrl.toLowerCase().includes('.m3u8'))
+    ? edgeStreamUrl(sourceUrl, sourceUrl.toLowerCase().includes('.m3u8'))
     : sourceUrl;
 
   useEffect(() => {
@@ -88,10 +88,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         hls.on(Hls.Events.ERROR, (_evt, data) => {
           if (data.fatal) {
             setLoading(false);
+            const code = data.response?.code ? ` (HTTP ${data.response.code})` : '';
             setErrorMsg(
               useProxy
-                ? 'Falha ao reproduzir stream HLS mesmo via Proxy.'
-                : 'Stream bloqueado pelo navegador (CORS/HTTP). Clique em "Usar Proxy" abaixo.'
+                ? `Falha no stream HLS via Proxy${code}. Tente alternar para MPEG-TS (.ts).`
+                : `Stream HLS bloqueado pelo navegador${code}. Clique em "Usar Proxy" abaixo.`
             );
           }
         });
@@ -117,12 +118,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       tsPlayer.attachMediaElement(video);
       tsPlayer.load();
       tryPlay();
-      tsPlayer.on(mpegts.Events.ERROR, () => {
+      tsPlayer.on(mpegts.Events.ERROR, (_type: string, detail: string) => {
         setLoading(false);
+        const info = detail ? ` (${detail})` : '';
         setErrorMsg(
           useProxy
-            ? 'Erro ao tocar MPEG-TS. Tente alternar para HLS (.m3u8).'
-            : 'Bloqueio de rede/CORS no MPEG-TS. Tente ativar "Usar Proxy" ou mudar para HLS.'
+            ? `Erro no MPEG-TS via Proxy${info}. Tente alternar para HLS (.m3u8).`
+            : `Bloqueio de rede/CORS no MPEG-TS${info}. Clique em "Usar Proxy" ou mude para HLS.`
         );
       });
     } else {
@@ -165,7 +167,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           tsPlayer.detachMediaElement();
           tsPlayer.destroy();
         } catch {
-          // ignore cleanup error
+          // ignore
         }
       }
       video.removeAttribute('src');
@@ -182,11 +184,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const togglePlay = () => {
     const v = videoRef.current;
     if (!v) return;
-    if (v.paused) {
-      v.play().catch(() => {});
-    } else {
-      v.pause();
-    }
+    if (v.paused) v.play().catch(() => {});
+    else v.pause();
   };
 
   const toggleMute = () => {
@@ -208,27 +207,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const toggleFullscreen = () => {
     const el = containerRef.current;
     if (!el) return;
-    if (!document.fullscreenElement) {
-      el.requestFullscreen?.().catch(() => {});
-    } else {
-      document.exitFullscreen?.().catch(() => {});
-    }
+    if (!document.fullscreenElement) el.requestFullscreen?.().catch(() => {});
+    else document.exitFullscreen?.().catch(() => {});
   };
 
   const togglePip = () => {
     const v = videoRef.current;
     if (!v || !document.pictureInPictureEnabled) return;
-    if (document.pictureInPictureElement) {
-      document.exitPictureInPicture().catch(() => {});
-    } else {
-      v.requestPictureInPicture?.().catch(() => {});
-    }
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+    else v.requestPictureInPicture?.().catch(() => {});
   };
 
   return (
     <div
       ref={containerRef}
-      className="group relative aspect-video w-full overflow-hidden rounded-2xl bg-black border border-white/10 shadow-2xl"
+      className="group relative aspect-video w-full overflow-hidden rounded-2xl bg-black border border-white/10 shadow-[0_20px_60px_rgba(0,0,0,0.65)]"
     >
       <video
         ref={videoRef}
@@ -236,34 +229,58 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         playsInline
         controls={!isLive}
         onClick={isLive ? togglePlay : undefined}
+        onDoubleClick={toggleFullscreen}
       />
 
       {/* Top info bar */}
-      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/80 via-black/40 to-transparent p-4 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
+      <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-3 bg-gradient-to-b from-black/85 via-black/40 to-transparent px-4 py-3 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             {isLive && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-red-600/90 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white">
+              <span className="inline-flex items-center gap-1 rounded-full bg-red-600 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-white">
                 <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
                 AO VIVO
               </span>
             )}
-            <h2 className="truncate text-sm sm:text-base font-semibold text-white">{title}</h2>
+            <h2 className="truncate text-sm font-semibold text-white">{title}</h2>
           </div>
           {subtitle && <p className="mt-0.5 truncate text-xs text-slate-300">{subtitle}</p>}
         </div>
+
+        {/* For VOD, put quick Proxy toggle on top-right so it never overlaps native bottom controls */}
+        {!isLive && (
+          <div className="pointer-events-auto flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={onToggleProxy}
+              className={`rounded-lg px-2.5 py-1 text-[11px] font-semibold backdrop-blur-md transition ${
+                useProxy
+                  ? 'bg-sky-500/30 text-sky-200 border border-sky-400/40'
+                  : 'bg-black/60 text-slate-200 border border-white/10 hover:bg-black/80'
+              }`}
+            >
+              {useProxy ? 'Proxy ON' : 'Direto'}
+            </button>
+            <button
+              onClick={() => setReloadNonce((n) => n + 1)}
+              className="rounded-lg bg-black/60 border border-white/10 p-1.5 text-slate-200 hover:bg-black/80"
+              title="Recarregar"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Loading spinner */}
       {loading && !errorMsg && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35">
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/30">
           <div className="h-10 w-10 animate-spin rounded-full border-2 border-sky-400 border-t-transparent" />
         </div>
       )}
 
       {/* Error overlay */}
       {errorMsg && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/80 p-6 text-center backdrop-blur-sm">
+        <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-black/85 p-6 text-center backdrop-blur-sm">
           <p className="max-w-md text-sm text-slate-200">{errorMsg}</p>
           <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
             <button
@@ -292,76 +309,86 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Bottom custom controls (Live or quick toggles) */}
-      <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/90 via-black/50 to-transparent px-4 py-3 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
-        <div className="flex items-center gap-2">
-          <button
-            onClick={togglePlay}
-            className="rounded-lg bg-white/10 p-2 text-white hover:bg-white/20 transition"
-            title={playing ? 'Pausar' : 'Reproduzir'}
-          >
-            {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
-          </button>
-
-          <button
-            onClick={toggleMute}
-            className="rounded-lg bg-white/10 p-2 text-white hover:bg-white/20 transition"
-            title={muted ? 'Ativar som' : 'Silenciar'}
-          >
-            {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
-          </button>
-
-          <input
-            type="range"
-            min={0}
-            max={1}
-            step={0.05}
-            value={muted ? 0 : volume}
-            onChange={(e) => changeVolume(parseFloat(e.target.value))}
-            className="hidden w-20 accent-sky-400 sm:block"
-          />
-        </div>
-
-        <div className="flex items-center gap-2">
-          {isLive && onToggleHls && (
+      {/* Custom bottom controls strictly for Live TV (no overlap with VOD native controls) */}
+      {isLive && (
+        <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-4 py-3 opacity-100 transition-opacity sm:opacity-0 sm:group-hover:opacity-100">
+          <div className="flex items-center gap-2">
             <button
-              onClick={onToggleHls}
-              className="rounded-lg bg-white/10 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-white/20 transition"
-              title="Alternar formato de stream"
+              onClick={togglePlay}
+              className="rounded-lg bg-white/10 p-2 text-white hover:bg-white/20 transition"
+              title={playing ? 'Pausar' : 'Reproduzir'}
             >
-              {preferHls ? 'HLS' : 'TS'}
+              {playing ? <Pause className="h-4 w-4" /> : <Play className="h-4 w-4" />}
             </button>
-          )}
 
-          <button
-            onClick={onToggleProxy}
-            className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
-              useProxy
-                ? 'bg-sky-500/25 text-sky-300 border border-sky-400/40'
-                : 'bg-white/10 text-slate-200 hover:bg-white/20'
-            }`}
-            title="Alternar Proxy de vídeo (útil para servidores HTTP)"
-          >
-            {useProxy ? 'Proxy ON' : 'Direto'}
-          </button>
+            <button
+              onClick={toggleMute}
+              className="rounded-lg bg-white/10 p-2 text-white hover:bg-white/20 transition"
+              title={muted ? 'Ativar som' : 'Silenciar'}
+            >
+              {muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+            </button>
 
-          <button
-            onClick={togglePip}
-            className="rounded-lg bg-white/10 p-2 text-white hover:bg-white/20 transition"
-            title="Picture-in-Picture"
-          >
-            <PictureInPicture2 className="h-4 w-4" />
-          </button>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={muted ? 0 : volume}
+              onChange={(e) => changeVolume(parseFloat(e.target.value))}
+              className="hidden w-20 accent-sky-400 sm:block"
+            />
+          </div>
 
-          <button
-            onClick={toggleFullscreen}
-            className="rounded-lg bg-white/10 p-2 text-white hover:bg-white/20 transition"
-            title="Tela cheia"
-          >
-            {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
-          </button>
+          <div className="flex items-center gap-1.5">
+            {onToggleHls && (
+              <button
+                onClick={onToggleHls}
+                className="rounded-lg bg-white/10 px-2.5 py-1.5 text-[11px] font-semibold text-slate-200 hover:bg-white/20 transition"
+                title="Alternar formato HLS / TS"
+              >
+                {preferHls ? 'HLS' : 'TS'}
+              </button>
+            )}
+
+            <button
+              onClick={onToggleProxy}
+              className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                useProxy
+                  ? 'bg-sky-500/25 text-sky-300 border border-sky-400/40'
+                  : 'bg-white/10 text-slate-200 hover:bg-white/20'
+              }`}
+              title="Alternar Proxy de vídeo"
+            >
+              {useProxy ? 'Proxy ON' : 'Direto'}
+            </button>
+
+            <button
+              onClick={() => setReloadNonce((n) => n + 1)}
+              className="rounded-lg bg-white/10 p-2 text-white hover:bg-white/20 transition"
+              title="Recarregar canal"
+            >
+              <RefreshCw className="h-4 w-4" />
+            </button>
+
+            <button
+              onClick={togglePip}
+              className="rounded-lg bg-white/10 p-2 text-white hover:bg-white/20 transition"
+              title="Picture-in-Picture"
+            >
+              <PictureInPicture2 className="h-4 w-4" />
+            </button>
+
+            <button
+              onClick={toggleFullscreen}
+              className="rounded-lg bg-white/10 p-2 text-white hover:bg-white/20 transition"
+              title="Tela cheia"
+            >
+              {isFullscreen ? <Minimize className="h-4 w-4" /> : <Maximize className="h-4 w-4" />}
+            </button>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };

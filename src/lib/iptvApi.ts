@@ -17,6 +17,10 @@ export function proxiedUrl(url: string, rewriteHls = false): string {
   return `/api/proxy?${rewriteHls ? 'rewrite=1&' : ''}url=${encodeURIComponent(url)}`;
 }
 
+export function edgeStreamUrl(url: string, rewriteHls = false): string {
+  return `/api/stream?${rewriteHls ? 'rewrite=1&' : ''}url=${encodeURIComponent(url)}`;
+}
+
 async function readErrorDetail(resp: Response): Promise<string> {
   try {
     const data = (await resp.json()) as { error?: string; hint?: string };
@@ -330,6 +334,14 @@ export function buildPlayableUrl(
   preferHls: boolean
 ): string {
   if (item.streamId.startsWith('http://') || item.streamId.startsWith('https://')) {
+    if (item.type === 'live') {
+      if (preferHls && item.streamId.toLowerCase().endsWith('.ts')) {
+        return item.streamId.slice(0, -3) + '.m3u8';
+      }
+      if (!preferHls && item.streamId.toLowerCase().endsWith('.m3u8')) {
+        return item.streamId.slice(0, -5) + '.ts';
+      }
+    }
     return item.streamId;
   }
   const base = cleanServer(creds);
